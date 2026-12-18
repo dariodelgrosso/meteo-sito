@@ -1,6 +1,9 @@
 // Genera dati.json per meteo-sito: UNA richiesta Open-Meteo
-// multi-localita', solo ECMWF IFS current, 110 province (20
-// capoluoghi sottoinsieme). Coordinate canoniche copiate da
+// multi-localita', solo ECMWF IFS current + hourly 7 giorni,
+// 110 province (20 capoluoghi sottoinsieme), dettaglio provincia
+// incluso: hourly_time condiviso + array compatti per provincia
+// [temp, code, precip, umidita', vento, is_day, neve].
+// Coordinate canoniche copiate da
 // src/util/province.js del repo sorgente (tabella 110/110).
 // Eseguito da GitHub Actions ogni 30 minuti: l'app legge il file
 // statico, zero chiamate Open-Meteo dal telefono degli utenti.
@@ -14,35 +17,62 @@ const url = 'https://api.open-meteo.com/v1/forecast' +
   '?latitude=' + ids.map((id) => COORDINATE[id][0]).join(',') +
   '&longitude=' + ids.map((id) => COORDINATE[id][1]).join(',') +
   '&current=temperature_2m,weather_code,is_day' +
-  '&models=ecmwf_ifs025&forecast_days=1&timezone=Europe%2FRome';
+  '&hourly=temperature_2m,weather_code,precipitation,' +
+  'relative_humidity_2m,wind_speed_10m,is_day,snowfall' +
+  '&models=ecmwf_ifs025&forecast_days=7&timezone=Europe%2FRome';
 const risposta = await fetch(url);
 if (!risposta.ok) throw new Error('Open-Meteo HTTP ' + risposta.status);
 const json = await risposta.json();
 const lista = Array.isArray(json) ? json : [json];
-if (lista.length !== ids.length || lista.some((v) => !v || !v.current)) {
+if (lista.length !== ids.length ||
+    lista.some((v) => !v || !v.current || !v.hourly || !v.hourly.time)) {
   throw new Error('Risposta non allineata: ' + lista.length + '/' + ids.length);
 }
+const hourlyTime = lista[0].hourly.time;
+if (hourlyTime.length < 7 * 24) {
+  throw new Error('Hourly incompleto: ' + hourlyTime.length + ' ore');
+}
+const arrotonda = (v, decimali) => {
+  const fattore = 10 ** decimali;
+  return Math.round((v || 0) * fattore) / fattore;
+};
 const province = {};
 ids.forEach((id, i) => {
   const c = lista[i].current;
-  if (!Number.isFinite(c.temperature_2m) || !Number.isFinite(c.weather_code)) {
+  const h = lista[i].hourly;
+  if (!Number.isFinite(c.temperature_2m) || !Number.isFinite(c.weather_code) ||
+      h.time.length !== hourlyTime.length) {
     throw new Error('Dati mancanti per ' + id);
   }
   province[id] = {
-    temp: Math.round(c.temperature_2m * 10) / 10,
+    temp: arrotonda(c.temperature_2m, 1),
     code: c.weather_code,
     is_day: c.is_day ? 1 : 0,
+    hourly: hourlyTime.map((_, ora) => [
+      arrotonda(h.temperature_2m[ora], 1),
+      h.weather_code[ora] ?? 3,
+      arrotonda(h.precipitation[ora], 2),
+      Math.round(h.relative_humidity_2m[ora] || 0),
+      Math.round(h.wind_speed_10m[ora] || 0),
+      h.is_day[ora] ? 1 : 0,
+      arrotonda(h.snowfall[ora], 2),
+    ]),
   };
 });
 const capoluoghi = {};
-CAPOLUOGHI.forEach((id) => { capoluoghi[id] = province[id]; });
+CAPOLUOGHI.forEach((id) => {
+  const v = province[id];
+  capoluoghi[id] = { temp: v.temp, code: v.code, is_day: v.is_day };
+});
 const snapshot = {
   generated_at: new Date().toISOString(),
   source: 'Open-Meteo',
   model: 'ecmwf_ifs025',
+  hourly_time: hourlyTime,
   capoluoghi,
   province,
 };
 await writeFile(output, JSON.stringify(snapshot) + '\n');
 console.log('dati.json: ' + ids.length + ' province, ' +
-  CAPOLUOGHI.length + ' capoluoghi -> ' + output);
+  CAPOLUOGHI.length + ' capoluoghi, ' + hourlyTime.length +
+  ' ore hourly -> ' + output);
