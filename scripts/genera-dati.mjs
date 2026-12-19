@@ -1,78 +1,153 @@
-// Genera dati.json per meteo-sito: UNA richiesta Open-Meteo
-// multi-localita', solo ECMWF IFS current + hourly 7 giorni,
-// 110 province (20 capoluoghi sottoinsieme), dettaglio provincia
-// incluso: hourly_time condiviso + array compatti per provincia
-// [temp, code, precip, umidita', vento, is_day, neve].
-// Coordinate canoniche copiate da
-// src/util/province.js del repo sorgente (tabella 110/110).
-// Eseguito da GitHub Actions ogni 30 minuti: l'app legge il file
-// statico, zero chiamate Open-Meteo dal telefono degli utenti.
-import { writeFile } from 'node:fs/promises';
+// Genera dati.json: CONSENSO 8 modelli precalcolato per 110
+// province, 7 giorni orari, capoluoghi/lista inclusi.
+// GitHub Actions lo esegue MAX 4 volte/giorno (dopo i run
+// 00/06/12/18): UNA richiesta Open-Meteo multi-localita' x
+// 8 modelli dall'IP GitHub. Telefono: zero chiamate Open-Meteo,
+// legge solo questo file statico.
+// Fallback: se per una provincia/ora restano <2 modelli ma IFS
+// c'e', si usa IFS dichiarato (modelliTotali=1); se manca anche
+// IFS l'ora viene saltata (null) e la provincia resta valida
+// solo se ha l'ora corrente.
+// Hourly compatto, hourly_time condiviso. Riga ora:
+// [temp, precipMm, umidita, ventoKmh, isDay, neveCm,
+//  probPioggia, nuvolosita, affidabilita(0 Bassa/1 Media/2 Alta),
+//  modelliAccordo, modelliTotali, quotaTemporale%]
+// Uso: node scripts/genera-dati.mjs [output]
+//      node scripts/genera-dati.mjs [output] --mock   (test, no rete)
+//      node scripts/genera-dati.mjs [output] --fixture risposta.json
+import { writeFile, mkdir, readFile } from 'node:fs/promises';
+import { dirname } from 'node:path';
+import { PROVINCE, CAPOLUOGHI } from '../src/util/province.js';
+import {
+  MODELLI_CONSENSO, VARIABILI_ORARIE, consensoOra, valoriModelliOra,
+} from '../src/util/consensoCore.js';
 
-const COORDINATE = {"CHIETI":[42.3483,14.1649],"AQUILA":[42.3505,13.3995],"PESCARA":[42.4584,14.2028],"TERAMO":[42.6612,13.699],"MATERA":[40.666,16.6046],"POTENZA":[40.6418,15.8079],"CATANZARO":[38.8825,16.6009],"COSENZA":[39.2989,16.2531],"CROTONE":[39.0808,17.1276],"REGGIO_DI_CALABRIA":[38.1105,15.6613],"VIBO_VALENTIA":[38.6762,16.1009],"AVELLINO":[40.9149,14.791],"BENEVENTO":[41.1307,14.7782],"CASERTA":[41.0726,14.3323],"NAPOLI":[40.8522,14.2681],"SALERNO":[40.6754,14.7933],"BOLOGNA":[44.4938,11.3387],"FERRARA":[44.838,11.6206],"FORLICESENA":[44.2218,12.0414],"MODENA":[44.6478,10.9254],"PARMA":[44.7993,10.3262],"PIACENZA":[45.0524,9.6934],"RAVENNA":[44.4134,12.2012],"REGGIO_NELLEMILIA":[44.6983,10.6312],"RIMINI":[44.0575,12.5653],"GORIZIA":[45.9409,13.6217],"PORDENONE":[45.9569,12.6605],"TRIESTE":[45.6495,13.7768],"UDINE":[46.0693,13.2371],"FROSINONE":[41.6398,13.3411],"LATINA":[41.4661,12.9043],"RIETI":[42.4048,12.8574],"ROMA":[41.8919,12.5113],"VITERBO":[42.4194,12.1056],"GENOVA":[44.4056,8.9463],"IMPERIA":[43.889,8.04],"LA_SPEZIA":[44.103,9.8238],"SAVONA":[44.309,8.477],"BERGAMO":[45.696,9.6672],"BRESCIA":[45.5356,10.2147],"COMO":[45.8082,9.0832],"CREMONA":[45.1332,10.0213],"LECCO":[45.8559,9.397],"LODI":[45.3099,9.5008],"MANTOVA":[45.1603,10.7978],"MILAN":[45.4643,9.1895],"MONZA_E_DELLA_BRIANZA":[45.58,9.2725],"PAVIA":[45.1921,9.1592],"SONDRIO":[46.1685,9.8713],"VARESE":[45.8206,8.8251],"ANCONA":[43.6072,13.5103],"ASCOLI_PICENO":[42.8535,13.5739],"FERMO":[43.163,13.7227],"MACERATA":[43.2979,13.4529],"PESARO_E_URBINO":[43.9092,12.9164],"CAMPOBASSO":[41.5595,14.6674],"ISERNIA":[41.596,14.234],"ALESSANDRIA":[44.9092,8.6101],"ASTI":[44.9016,8.2075],"BIELLA":[45.563,8.058],"CUNEO":[44.3907,7.5483],"NOVARA":[45.4469,8.6212],"TORINO":[45.0705,7.6868],"VERBANOCUSIOOSSOLA":[45.9214,8.5518],"VERCELLI":[45.3216,8.4199],"BARI":[41.1207,16.8698],"BARLETTAANDRIATRANI":[41.3143,16.2816],"BRINDISI":[40.6322,17.9361],"FOGGIA":[41.4584,15.5519],"LECCE":[40.3548,18.1724],"TARANTO":[40.4644,17.2471],"CAGLIARI":[39.2305,9.1192],"CARBONIA-IGLESIAS":[39.1647,8.5213],"MEDIO-CAMPIDANO":[39.5618,8.8997],"NUORO":[40.3199,9.3257],"OGLIASTRA":[39.8793,9.5402],"OLBIA-TEMPIO":[40.9234,9.498],"ORISTANO":[39.9036,8.5926],"SASSARI":[40.7259,8.5555],"AGRIGENTO":[37.3107,13.5766],"CALTANISSETTA":[37.4903,14.0622],"CATANIA":[37.4922,15.0704],"ENNA":[37.5655,14.2743],"MESSINA":[38.1939,15.5526],"PALERMO":[38.1166,13.3636],"RAGUSA":[36.9257,14.7244],"SIRACUSA":[37.0754,15.2866],"TRAPANI":[38.0176,12.5362],"AREZZO":[43.4628,11.8807],"FIRENZE":[43.7792,11.2463],"GROSSETO":[42.763,11.1094],"LIVORNO":[43.5443,10.3262],"LUCCA":[43.8437,10.5045],"MASSACARRARA":[44.0354,10.1393],"PISA":[43.7085,10.4036],"PISTOIA":[43.9306,10.9237],"PRATO":[43.8805,11.097],"SIENA":[43.3182,11.3306],"BOLZANO":[46.4907,11.3398],"TRENTO":[46.0679,11.1211],"PERUGIA":[43.1122,12.3888],"TERNI":[42.5633,12.6433],"BELLUNO":[46.1426,12.2156],"PADOVA":[45.408,11.8859],"ROVIGO":[45.0698,11.7902],"TREVISO":[45.6667,12.2416],"VENEZIA":[45.4371,12.3326],"VERONA":[45.4385,10.9938],"VICENZA":[45.5467,11.5475],"aosta":[45.7376,7.3172]};
-const CAPOLUOGHI = ["TORINO","aosta","MILAN","TRENTO","VENEZIA","TRIESTE","GENOVA","BOLOGNA","FIRENZE","PERUGIA","ANCONA","ROMA","AQUILA","CAMPOBASSO","NAPOLI","BARI","POTENZA","CATANZARO","PALERMO","CAGLIARI"];
-const output = process.argv[2] || 'dati.json';
-const ids = Object.keys(COORDINATE);
+const args = process.argv.slice(2);
+const output = args.find((a) => !a.startsWith('--')) || 'public/dati.json';
+const mock = args.includes('--mock');
+const fixtureIdx = args.indexOf('--fixture');
+const ids = Object.keys(PROVINCE);
+const modelli = MODELLI_CONSENSO.map((m) => m.id).join(',');
+
 const url = 'https://api.open-meteo.com/v1/forecast' +
-  '?latitude=' + ids.map((id) => COORDINATE[id][0]).join(',') +
-  '&longitude=' + ids.map((id) => COORDINATE[id][1]).join(',') +
-  '&current=temperature_2m,weather_code,is_day' +
-  '&hourly=temperature_2m,weather_code,precipitation,' +
-  'relative_humidity_2m,wind_speed_10m,is_day,snowfall' +
-  '&models=ecmwf_ifs025&forecast_days=7&timezone=Europe%2FRome';
-const risposta = await fetch(url);
-if (!risposta.ok) throw new Error('Open-Meteo HTTP ' + risposta.status);
-const json = await risposta.json();
+  `?latitude=${ids.map((id) => PROVINCE[id].lat).join(',')}` +
+  `&longitude=${ids.map((id) => PROVINCE[id].lon).join(',')}` +
+  `&hourly=${VARIABILI_ORARIE}&models=${modelli}` +
+  '&forecast_days=7&timezone=Europe%2FRome';
+
+// Fixture sintetica deterministica per test senza bruciare API:
+// stessa forma della risposta multi-localita' x multi-modello.
+const rispostaMock = () => {
+  const inizio = new Date(); inizio.setMinutes(0, 0, 0);
+  const tempi = Array.from({ length: 168 }, (_, i) =>
+    new Date(inizio.getTime() + i * 3600000).toISOString().slice(0, 16));
+  return ids.map((id, p) => {
+    const hourly = { time: tempi };
+    MODELLI_CONSENSO.forEach((m, mi) => {
+      const base = 8 + (p % 10) + mi * 0.4;
+      const serie = (f) => tempi.map((_, i) => f(i));
+      hourly[`temperature_2m_${m.id}`] = serie((i) =>
+        Math.round((base + 4 * Math.sin(i / 4)) * 10) / 10);
+      hourly[`relative_humidity_2m_${m.id}`] = serie(() => 70);
+      hourly[`weather_code_${m.id}`] = serie((i) => (i % 24 < 6 ? 61 : 2));
+      hourly[`precipitation_${m.id}`] = serie((i) => (i % 24 < 6 ? 0.6 : 0));
+      hourly[`snowfall_${m.id}`] = serie(() => 0);
+      hourly[`cloud_cover_${m.id}`] = serie(() => 60);
+      hourly[`pressure_msl_${m.id}`] = serie(() => 1015);
+      hourly[`wind_speed_10m_${m.id}`] = serie(() => 12);
+      hourly[`wind_direction_10m_${m.id}`] = serie(() => 180);
+      hourly[`is_day_${m.id}`] = serie((i) => (i % 24 >= 7 && i % 24 <= 18 ? 1 : 0));
+    });
+    return { hourly };
+  });
+};
+
+let json;
+if (mock) {
+  json = rispostaMock();
+} else if (fixtureIdx >= 0) {
+  json = JSON.parse(await readFile(args[fixtureIdx + 1], 'utf8'));
+} else {
+  const risposta = await fetch(url);
+  if (!risposta.ok) throw new Error(`Open-Meteo HTTP ${risposta.status}`);
+  json = await risposta.json();
+}
 const lista = Array.isArray(json) ? json : [json];
 if (lista.length !== ids.length ||
-    lista.some((v) => !v || !v.current || !v.hourly || !v.hourly.time)) {
-  throw new Error('Risposta non allineata: ' + lista.length + '/' + ids.length);
+    lista.some((v) => !v || !v.hourly || !v.hourly.time)) {
+  throw new Error(`Risposta non allineata: ${lista.length}/${ids.length}`);
 }
 const hourlyTime = lista[0].hourly.time;
 if (hourlyTime.length < 7 * 24) {
-  throw new Error('Hourly incompleto: ' + hourlyTime.length + ' ore');
+  throw new Error(`Hourly incompleto: ${hourlyTime.length} ore`);
 }
-const arrotonda = (v, decimali) => {
-  const fattore = 10 ** decimali;
-  return Math.round((v || 0) * fattore) / fattore;
-};
+
+const r1 = (v) => Math.round((v || 0) * 10) / 10;
+const r2 = (v) => Math.round((v || 0) * 100) / 100;
+const AFFID = { Bassa: 0, Media: 1, Alta: 2 };
+const oraCorrente = new Date(); oraCorrente.setMinutes(0, 0, 0);
+let idxCorrente = hourlyTime.findIndex((t) => new Date(t) >= oraCorrente);
+if (idxCorrente < 0) idxCorrente = 0;
+
 const province = {};
-ids.forEach((id, i) => {
-  const c = lista[i].current;
-  const h = lista[i].hourly;
-  if (!Number.isFinite(c.temperature_2m) || !Number.isFinite(c.weather_code) ||
-      h.time.length !== hourlyTime.length) {
-    throw new Error('Dati mancanti per ' + id);
-  }
+let fallbackIfs = 0;
+ids.forEach((id, p) => {
+  const hourly = lista[p].hourly;
+  const righe = hourlyTime.map((t, i) => {
+    const oreDaOra = (new Date(t) - oraCorrente) / 3600000;
+    const valori = valoriModelliOra(hourly, i);
+    let c = consensoOra(valori, oreDaOra);
+    if (!c || c.modelliTotali < 2) {
+      // Fallback dichiarato IFS singolo, se presente.
+      const soloIfs = { ecmwf_ifs025: valori.ecmwf_ifs025 };
+      const cIfs = valori.ecmwf_ifs025 && valori.ecmwf_ifs025.temp != null
+        ? consensoOra(soloIfs, oreDaOra) : null;
+      if (cIfs) { c = cIfs; fallbackIfs++; }
+      else if (!c) return null;
+    }
+    return [
+      r1(c.temp), r2(c.mmPioggia), Math.round(c.umidita ?? 0),
+      Math.round(c.ventoKmh || 0), c.isDay ? 1 : 0, r2(c.cmNeve),
+      Math.round(c.probPioggia), Math.round(c.nuvolosita ?? 50),
+      AFFID[c.affidabilita] ?? 1, c.modelliAccordo, c.modelliTotali,
+      Math.round((c.quotaTemporale || 0) * 100),
+    ];
+  });
+  const corrente = righe[idxCorrente] || righe.find(Boolean);
+  if (!corrente) throw new Error(`Nessun dato consenso per ${id}`);
+  // Condizione corrente dal consenso (tipo+code), non weather_code.
+  const valoriCorrenti = valoriModelliOra(hourly, idxCorrente);
+  const cCorrente = consensoOra(valoriCorrenti, 0);
   province[id] = {
-    temp: arrotonda(c.temperature_2m, 1),
-    code: c.weather_code,
-    is_day: c.is_day ? 1 : 0,
-    hourly: hourlyTime.map((_, ora) => [
-      arrotonda(h.temperature_2m[ora], 1),
-      h.weather_code[ora] ?? 3,
-      arrotonda(h.precipitation[ora], 2),
-      Math.round(h.relative_humidity_2m[ora] || 0),
-      Math.round(h.wind_speed_10m[ora] || 0),
-      h.is_day[ora] ? 1 : 0,
-      arrotonda(h.snowfall[ora], 2),
-    ]),
+    temp: corrente[0],
+    code: cCorrente ? cCorrente.condition.code : 1006,
+    tipo: cCorrente ? cCorrente.condition.tipo : 'nuvoloso',
+    is_day: corrente[4],
+    prob: corrente[6],
+    affidabilita: corrente[8],
+    modelliAccordo: corrente[9],
+    modelliTotali: corrente[10],
+    hourly: righe,
   };
 });
 const capoluoghi = {};
 CAPOLUOGHI.forEach((id) => {
-  const v = province[id];
-  capoluoghi[id] = { temp: v.temp, code: v.code, is_day: v.is_day };
+  const { temp, code, tipo, is_day, prob, affidabilita,
+    modelliAccordo, modelliTotali } = province[id];
+  capoluoghi[id] = { temp, code, tipo, is_day, prob, affidabilita,
+    modelliAccordo, modelliTotali };
 });
 const snapshot = {
   generated_at: new Date().toISOString(),
   source: 'Open-Meteo',
-  model: 'ecmwf_ifs025',
+  tipo: 'consenso',
+  modelli: MODELLI_CONSENSO.map((m) => m.label),
   hourly_time: hourlyTime,
   capoluoghi,
   province,
 };
-await writeFile(output, JSON.stringify(snapshot) + '\n');
-console.log('dati.json: ' + ids.length + ' province, ' +
-  CAPOLUOGHI.length + ' capoluoghi, ' + hourlyTime.length +
-  ' ore hourly -> ' + output);
+await mkdir(dirname(output), { recursive: true });
+await writeFile(output, `${JSON.stringify(snapshot)}\n`);
+console.log(`dati.json consenso: ${ids.length} province, ` +
+  `${CAPOLUOGHI.length} capoluoghi, ${hourlyTime.length} ore, ` +
+  `fallback IFS ore=${fallbackIfs} -> ${output}`);
