@@ -10,11 +10,19 @@
 import { writeFile, mkdir, readFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 
+// controllo: serie senza suffisso _memberNN = run ufficiale
+// (membro 00), salvata per prima e dichiarata con flag
+// "controllo" per famiglia. WeatherNext 2: 64 membri equivalenti,
+// nessun ufficiale. Stessa unica richiesta, nessuna chiamata extra.
 const MODELLI = [
-  'ecmwf_ifs025_ensemble', 'ecmwf_aifs025_ensemble',
-  'google_weathernext2_ensemble', 'icon_seamless_eps',
-  'ncep_gefs05', 'ncep_aigefs025', 'gem_global_ensemble',
-  'ukmo_global_ensemble_20km',
+  { id: 'ecmwf_ifs025_ensemble', controllo: true },
+  { id: 'ecmwf_aifs025_ensemble', controllo: true },
+  { id: 'google_weathernext2_ensemble', controllo: false },
+  { id: 'icon_seamless_eps', controllo: true },
+  { id: 'ncep_gefs05', controllo: true },
+  { id: 'ncep_aigefs025', controllo: true },
+  { id: 'gem_global_ensemble', controllo: true },
+  { id: 'ukmo_global_ensemble_20km', controllo: true },
 ];
 const VARIABILI = ['temperature_850hPa', 'temperature_2m',
   'pressure_msl', 'precipitation'];
@@ -28,7 +36,7 @@ const fixtureIdx = args.indexOf('--fixture');
 
 const url = 'https://ensemble-api.open-meteo.com/v1/ensemble' +
   `?latitude=${BENEVENTO.lat}&longitude=${BENEVENTO.lon}` +
-  `&hourly=${VARIABILI.join(',')}&models=${MODELLI.join(',')}` +
+  `&hourly=${VARIABILI.join(',')}&models=${MODELLI.map((m) => m.id).join(',')}` +
   '&forecast_days=15&timezone=Europe%2FRome';
 
 const MEMBRI_MOCK = [51, 51, 64, 40, 31, 31, 21, 18];
@@ -37,10 +45,12 @@ const rispostaMock = () => {
   const tempi = Array.from({ length: 360 }, (_, i) =>
     new Date(inizio.getTime() + i * 3600000).toISOString().slice(0, 16));
   const hourly = { time: tempi };
-  MODELLI.forEach((modello, mi) => {
+  MODELLI.forEach(({ id: modello, controllo }, mi) => {
     for (let membro = 0; membro < MEMBRI_MOCK[mi]; membro++) {
-      const suffisso = membro === 0 ? '' :
-        `_member${String(membro).padStart(2, '0')}`;
+      // Senza controllo (WeatherNext): membri 01..64, nessuno ufficiale.
+      const numero = controllo ? membro : membro + 1;
+      const suffisso = numero === 0 ? '' :
+        `_member${String(numero).padStart(2, '0')}`;
       const scarto = Math.sin(membro * 1.7 + mi) * 2;
       const serie = (base, amp) => tempi.map((_, i) =>
         Math.round((base + scarto + amp * Math.sin(i / 5 + membro)) * 10) / 10);
@@ -71,6 +81,7 @@ const tempi = json.hourly.time;
 
 const serieMembri = (variabile, modello) => {
   const serie = [];
+  // Prima serie = run ufficiale se il modello ne ha uno.
   const controllo = json.hourly[`${variabile}_${modello}`];
   if (controllo && controllo.some((v) => v != null)) serie.push(controllo);
   Object.keys(json.hourly)
@@ -85,11 +96,13 @@ const serieMembri = (variabile, modello) => {
 };
 
 let totaleMembri = 0;
-const famiglie = MODELLI.map((modello) => {
+const famiglie = MODELLI.map(({ id: modello, controllo }) => {
   const dati = {};
   VARIABILI.forEach((v) => { dati[v] = serieMembri(v, modello); });
   totaleMembri += Math.max(...VARIABILI.map((v) => dati[v].length));
-  return { id: modello, dati };
+  // Flag compatibile: i client vecchi lo ignorano, i nuovi sanno
+  // che la prima serie di ogni variabile e' il run ufficiale.
+  return { id: modello, controllo, dati };
 });
 if (totaleMembri < 100) {
   throw new Error(`Membri ensemble insufficienti: ${totaleMembri}`);
