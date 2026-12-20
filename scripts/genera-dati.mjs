@@ -20,6 +20,7 @@ import { dirname } from 'node:path';
 import { PROVINCE, CAPOLUOGHI } from '../src/util/province.js';
 import {
   MODELLI_CONSENSO, VARIABILI_ORARIE, consensoOra, valoriModelliOra,
+  condizioneConsenso,
 } from '../src/util/consensoCore.js';
 
 const args = process.argv.slice(2);
@@ -85,9 +86,18 @@ if (hourlyTime.length < 7 * 24) {
 const r1 = (v) => Math.round((v || 0) * 10) / 10;
 const r2 = (v) => Math.round((v || 0) * 100) / 100;
 const AFFID = { Bassa: 0, Media: 1, Alta: 2 };
-const oraCorrente = new Date(); oraCorrente.setMinutes(0, 0, 0);
-let idxCorrente = hourlyTime.findIndex((t) => new Date(t) >= oraCorrente);
-if (idxCorrente < 0) idxCorrente = 0;
+// Ora corrente in Europe/Rome, NON nel fuso del runner (GitHub
+// Actions e' UTC: il riassunto usciva indietro di 1-2 ore rispetto
+// a hourly_time locale, es. generato 12:07 Roma con riassunto
+// 11:00). hourly_time e' locale senza offset: confronto testuale
+// con l'ora Roma corrente formattata allo stesso modo.
+const oraRoma = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'Europe/Rome', year: 'numeric', month: '2-digit',
+  day: '2-digit', hour: '2-digit', hourCycle: 'h23',
+}).format(new Date()).replace(' ', 'T') + ':00';
+const oraCorrente = new Date(oraRoma + ':00Z');
+let idxCorrente = hourlyTime.findIndex((t) => t >= oraRoma);
+if (idxCorrente < 0) idxCorrente = hourlyTime.length - 1;
 
 const province = {};
 let fallbackIfs = 0;
@@ -115,9 +125,15 @@ ids.forEach((id, p) => {
   });
   const corrente = righe[idxCorrente] || righe.find(Boolean);
   if (!corrente) throw new Error(`Nessun dato consenso per ${id}`);
-  // Condizione corrente dal consenso (tipo+code), non weather_code.
-  const valoriCorrenti = valoriModelliOra(hourly, idxCorrente);
-  const cCorrente = consensoOra(valoriCorrenti, 0);
+  // Condizione riassunto dalla STESSA riga hourly arrotondata che
+  // legge il client (stesse soglie/valori): riassunto e dettaglio
+  // non possono divergere per arrotondamento.
+  const cCorrente = { condition: condizioneConsenso({
+    probPioggia: corrente[6], mmPioggia: corrente[1],
+    cmNeve: corrente[5], nuvolosita: corrente[7], temp: corrente[0],
+    umidita: corrente[2], ventoKmh: corrente[3],
+    quotaTemporale: (corrente[11] || 0) / 100, isDay: corrente[4],
+  }) };
   province[id] = {
     temp: corrente[0],
     code: cCorrente ? cCorrente.condition.code : 1006,
