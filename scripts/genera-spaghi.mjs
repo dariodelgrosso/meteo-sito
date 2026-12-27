@@ -1,10 +1,10 @@
 // Genera spaghi-benevento.json: TUTTI gli ensemble (307 membri)
 // per Benevento, parametri T850/T2m/pressione + pioggia, 15 giorni
-// orari. GitHub Actions MAX 4 volte/giorno, UNA richiesta ensemble
+// orari. GitHub Actions MAX 8 volte/giorno, UNA richiesta ensemble
 // dall'IP GitHub. App: legge il file statico, zero API di default.
 // Compatto: valori interi scalati (temp/pressione/pioggia x10),
 // tempi condivisi una volta, membri per famiglia in ordine.
-// Capoluoghi: NON precalcolati (20 file x ~1-2 MB con churn 4x/giorno
+// Capoluoghi: NON precalcolati (20 file x ~1-2 MB con churn 8x/giorno
 // nel repo); ricerca localita' con cache bucket 6h lato app.
 // Uso: node scripts/genera-spaghi.mjs [output] [--mock|--fixture f]
 import { writeFile, mkdir, readFile } from 'node:fs/promises';
@@ -74,6 +74,7 @@ else if (fixtureIdx >= 0) {
 } else {
   const risposta = await fetch(url);
   if (!risposta.ok) throw new Error(`Ensemble HTTP ${risposta.status}`);
+  console.log(`Open-Meteo X-RateLimit-Cost: ${risposta.headers.get('x-ratelimit-cost') || 'n.d.'}`);
   json = await risposta.json();
 }
 if (!json.hourly || !json.hourly.time) throw new Error('Ensemble vuoto');

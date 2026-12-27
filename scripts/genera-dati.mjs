@@ -1,8 +1,8 @@
 // Genera dati.json: CONSENSO 8 modelli precalcolato per 110
 // province, 7 giorni orari, capoluoghi/lista inclusi.
-// GitHub Actions lo esegue MAX 4 volte/giorno (dopo i run
+// GitHub Actions lo esegue MAX 8 volte/giorno (dopo i run
 // 00/06/12/18): UNA richiesta Open-Meteo multi-localita' x
-// 8 modelli dall'IP GitHub. Telefono: zero chiamate Open-Meteo,
+// 8 modelli dall'IP GitHub, in due richieste da 55 province. Telefono: zero chiamate Open-Meteo,
 // legge solo questo file statico.
 // Fallback: se per una provincia/ora restano <2 modelli ma IFS
 // c'e', si usa IFS dichiarato (modelliTotali=1); se manca anche
@@ -20,7 +20,6 @@ import { dirname } from 'node:path';
 import { PROVINCE, CAPOLUOGHI } from '../src/util/province.js';
 import {
   MODELLI_CONSENSO, VARIABILI_ORARIE, consensoOra, valoriModelliOra,
-  condizioneConsenso,
 } from '../src/util/consensoCore.js';
 
 const args = process.argv.slice(2);
@@ -30,11 +29,17 @@ const fixtureIdx = args.indexOf('--fixture');
 const ids = Object.keys(PROVINCE);
 const modelli = MODELLI_CONSENSO.map((m) => m.id).join(',');
 
-const url = 'https://api.open-meteo.com/v1/forecast' +
-  `?latitude=${ids.map((id) => PROVINCE[id].lat).join(',')}` +
-  `&longitude=${ids.map((id) => PROVINCE[id].lon).join(',')}` +
+const urlPer = (gruppo) => 'https://api.open-meteo.com/v1/forecast' +
+  `?latitude=${gruppo.map((id) => PROVINCE[id].lat).join(',')}` +
+  `&longitude=${gruppo.map((id) => PROVINCE[id].lon).join(',')}` +
   `&hourly=${VARIABILI_ORARIE}&models=${modelli}` +
   '&forecast_days=7&timezone=Europe%2FRome';
+// Due meta' da 55 province: 55 x 10 variabili x 8 modelli / 10 =
+// 440 chiamate pesate ciascuna, sotto il limite 600/minuto (una
+// richiesta unica da 110 peserebbe 880). Pausa 65s tra le meta';
+// il workflow attende altri 65s prima degli Spaghi (~131,6).
+const GRUPPI = [ids.slice(0, 55), ids.slice(55)];
+const attesa = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // Fixture sintetica deterministica per test senza bruciare API:
 // stessa forma della risposta multi-localita' x multi-modello.
@@ -69,9 +74,16 @@ if (mock) {
 } else if (fixtureIdx >= 0) {
   json = JSON.parse(await readFile(args[fixtureIdx + 1], 'utf8'));
 } else {
-  const risposta = await fetch(url);
-  if (!risposta.ok) throw new Error(`Open-Meteo HTTP ${risposta.status}`);
-  json = await risposta.json();
+  json = [];
+  for (let g = 0; g < GRUPPI.length; g++) {
+    if (g > 0) await attesa(65000);
+    const risposta = await fetch(urlPer(GRUPPI[g]));
+    if (!risposta.ok) throw new Error(`Open-Meteo HTTP ${risposta.status}`);
+    console.log(`Open-Meteo gruppo ${g + 1}/${GRUPPI.length} ` +
+      `X-RateLimit-Cost: ${risposta.headers.get('x-ratelimit-cost') || 'n.d.'}`);
+    const parte = await risposta.json();
+    json.push(...(Array.isArray(parte) ? parte : [parte]));
+  }
 }
 const lista = Array.isArray(json) ? json : [json];
 if (lista.length !== ids.length ||
@@ -86,18 +98,9 @@ if (hourlyTime.length < 7 * 24) {
 const r1 = (v) => Math.round((v || 0) * 10) / 10;
 const r2 = (v) => Math.round((v || 0) * 100) / 100;
 const AFFID = { Bassa: 0, Media: 1, Alta: 2 };
-// Ora corrente in Europe/Rome, NON nel fuso del runner (GitHub
-// Actions e' UTC: il riassunto usciva indietro di 1-2 ore rispetto
-// a hourly_time locale, es. generato 12:07 Roma con riassunto
-// 11:00). hourly_time e' locale senza offset: confronto testuale
-// con l'ora Roma corrente formattata allo stesso modo.
-const oraRoma = new Intl.DateTimeFormat('sv-SE', {
-  timeZone: 'Europe/Rome', year: 'numeric', month: '2-digit',
-  day: '2-digit', hour: '2-digit', hourCycle: 'h23',
-}).format(new Date()).replace(' ', 'T') + ':00';
-const oraCorrente = new Date(oraRoma + ':00Z');
-let idxCorrente = hourlyTime.findIndex((t) => t >= oraRoma);
-if (idxCorrente < 0) idxCorrente = hourlyTime.length - 1;
+const oraCorrente = new Date(); oraCorrente.setMinutes(0, 0, 0);
+let idxCorrente = hourlyTime.findIndex((t) => new Date(t) >= oraCorrente);
+if (idxCorrente < 0) idxCorrente = 0;
 
 const province = {};
 let fallbackIfs = 0;
@@ -125,15 +128,9 @@ ids.forEach((id, p) => {
   });
   const corrente = righe[idxCorrente] || righe.find(Boolean);
   if (!corrente) throw new Error(`Nessun dato consenso per ${id}`);
-  // Condizione riassunto dalla STESSA riga hourly arrotondata che
-  // legge il client (stesse soglie/valori): riassunto e dettaglio
-  // non possono divergere per arrotondamento.
-  const cCorrente = { condition: condizioneConsenso({
-    probPioggia: corrente[6], mmPioggia: corrente[1],
-    cmNeve: corrente[5], nuvolosita: corrente[7], temp: corrente[0],
-    umidita: corrente[2], ventoKmh: corrente[3],
-    quotaTemporale: (corrente[11] || 0) / 100, isDay: corrente[4],
-  }) };
+  // Condizione corrente dal consenso (tipo+code), non weather_code.
+  const valoriCorrenti = valoriModelliOra(hourly, idxCorrente);
+  const cCorrente = consensoOra(valoriCorrenti, 0);
   province[id] = {
     temp: corrente[0],
     code: cCorrente ? cCorrente.condition.code : 1006,
