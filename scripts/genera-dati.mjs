@@ -34,33 +34,50 @@ const urlPer = (gruppo) => 'https://api.open-meteo.com/v1/forecast' +
   `&longitude=${gruppo.map((id) => PROVINCE[id].lon).join(',')}` +
   `&hourly=${VARIABILI_ORARIE}&models=${modelli}` +
   '&forecast_days=7&timezone=Europe%2FRome';
-// Quattro gruppi da ~28 province: 28 x 10 variabili x 8 modelli
-// / 10 = ~224 chiamate pesate ciascuno, ben sotto il limite
-// 600/minuto e con piu' probabilita' di rientrare nella quota
-// residua dell'IP condiviso GitHub (28-29/12: run falliti nello
-// step consenso dopo la pausa, seconda meta' da 440 respinta).
-// Pausa 35s tra i gruppi (max 2 gruppi/minuto = ~448 pesate);
+// Otto gruppi da ~14 province: 14 x 10 variabili x 8 modelli
+// / 10 = ~112 chiamate pesate ciascuno (misurato 29/12: 7
+// province = cost 56, risposta 0,9s da IP non condiviso).
+// Gruppi piccoli = piu' probabilita' di rientrare nella quota
+// residua dell'IP condiviso GitHub e, se un gruppo fallisce,
+// si perdono solo ~14 province invece di tutto (vedi sotto:
+// province mancanti riusate dallo snapshot precedente,
+// dichiarate in province_non_aggiornate, mai inventate).
+// Pausa 20s tra i gruppi (max ~336 pesate/minuto, limite 600);
 // il workflow attende altri 65s prima degli Spaghi (~131,6).
-const GRUPPI = [ids.slice(0, 28), ids.slice(28, 56),
-  ids.slice(56, 83), ids.slice(83)];
+const GRUPPI = [];
+for (let i = 0; i < ids.length; i += 14) GRUPPI.push(ids.slice(i, i + 14));
 const attesa = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// Fetch con retry limitato su 429/5xx: l'IP egress GitHub e'
-// condiviso, la quota Open-Meteo puo' essere momentaneamente
-// esaurita da altri. Backoff 70s/140s, max 3 tentativi; log con
-// status e corpo errore per diagnosi nei run.
+// Fetch con timeout e retry su 429/5xx E su errori di rete:
+// il 29/12 run #36 e' morto su timeout connessione
+// api.open-meteo.com e il vecchio retry NON lo copriva (fetch
+// che lancia non veniva catturato: zero retry reali).
+// Backoff 30s/60s/120s, max 4 tentativi, Retry-After rispettato.
 const fetchConRetry = async (url, etichetta) => {
   let ultimoErrore;
-  for (let tentativo = 1; tentativo <= 3; tentativo++) {
-    const risposta = await fetch(url);
-    if (risposta.ok) return risposta;
-    const corpo = (await risposta.text()).slice(0, 300);
-    ultimoErrore = new Error(
-      `Open-Meteo HTTP ${risposta.status} (${etichetta}): ${corpo}`);
-    console.log(`Tentativo ${tentativo}/3 ${etichetta}: ` +
-      `HTTP ${risposta.status} ${corpo}`);
-    if (risposta.status !== 429 && risposta.status < 500) break;
-    if (tentativo < 3) await attesa(tentativo * 70000);
+  for (let tentativo = 1; tentativo <= 4; tentativo++) {
+    try {
+      const risposta = await fetch(url,
+        { signal: AbortSignal.timeout(60000) });
+      if (risposta.ok) return risposta;
+      const corpo = (await risposta.text()).slice(0, 300);
+      ultimoErrore = new Error(
+        `Open-Meteo HTTP ${risposta.status} (${etichetta}): ${corpo}`);
+      console.log(`Tentativo ${tentativo}/4 ${etichetta}: ` +
+        `HTTP ${risposta.status} ${corpo}`);
+      if (risposta.status !== 429 && risposta.status < 500) break;
+      const retryAfter = Number(risposta.headers.get('retry-after'));
+      if (tentativo < 4) {
+        await attesa(Number.isFinite(retryAfter) && retryAfter > 0
+          ? Math.min(retryAfter, 180) * 1000
+          : tentativo * 30000);
+      }
+    } catch (e) {
+      ultimoErrore = new Error(
+        `Open-Meteo rete (${etichetta}): ${e.cause?.code || e.name} ${e.message}`);
+      console.log(`Tentativo ${tentativo}/4 ${etichetta}: ${ultimoErrore.message}`);
+      if (tentativo < 4) await attesa(tentativo * 30000);
+    }
   }
   throw ultimoErrore;
 };
@@ -98,23 +115,42 @@ if (mock) {
 } else if (fixtureIdx >= 0) {
   json = JSON.parse(await readFile(args[fixtureIdx + 1], 'utf8'));
 } else {
-  json = [];
+  json = new Array(ids.length).fill(null);
+  let gruppiOk = 0;
   for (let g = 0; g < GRUPPI.length; g++) {
-    if (g > 0) await attesa(35000);
-    const risposta = await fetchConRetry(
-      urlPer(GRUPPI[g]), `gruppo ${g + 1}/${GRUPPI.length}`);
-    console.log(`Open-Meteo gruppo ${g + 1}/${GRUPPI.length} ` +
-      `X-RateLimit-Cost: ${risposta.headers.get('x-ratelimit-cost') || 'n.d.'}`);
-    const parte = await risposta.json();
-    json.push(...(Array.isArray(parte) ? parte : [parte]));
+    if (g > 0) await attesa(20000);
+    try {
+      const risposta = await fetchConRetry(
+        urlPer(GRUPPI[g]), `gruppo ${g + 1}/${GRUPPI.length}`);
+      console.log(`Open-Meteo gruppo ${g + 1}/${GRUPPI.length} ` +
+        `X-RateLimit-Cost: ${risposta.headers.get('x-ratelimit-cost') || 'n.d.'}`);
+      const parte = await risposta.json();
+      const righe = Array.isArray(parte) ? parte : [parte];
+      if (righe.length !== GRUPPI[g].length) {
+        throw new Error(`gruppo ${g + 1}: ${righe.length}/${GRUPPI[g].length} localita'`);
+      }
+      righe.forEach((r, i) => { json[g * 14 + i] = r; });
+      gruppiOk++;
+    } catch (e) {
+      // Gruppo perso: si continua, le sue province vengono
+      // riusate dallo snapshot precedente (dichiarato sotto).
+      console.log(`::warning::${e.message} - gruppo saltato`);
+    }
   }
+  if (gruppiOk === 0) throw new Error('Nessun gruppo consenso riuscito');
+  console.log(`Gruppi consenso riusciti: ${gruppiOk}/${GRUPPI.length}`);
 }
 const lista = Array.isArray(json) ? json : [json];
 if (lista.length !== ids.length ||
-    lista.some((v) => !v || !v.hourly || !v.hourly.time)) {
+    lista.every((v) => !v || !v.hourly || !v.hourly.time)) {
   throw new Error(`Risposta non allineata: ${lista.length}/${ids.length}`);
 }
-const hourlyTime = lista[0].hourly.time;
+const hourlyTime = lista.find((v) => v && v.hourly && v.hourly.time).hourly.time;
+// Snapshot precedente per riusare le province dei gruppi falliti
+// (dati veri ma piu' vecchi, dichiarati; mai inventati).
+let precedente = null;
+try { precedente = JSON.parse(await readFile(output, 'utf8')); } catch {}
+const provinceNonAggiornate = [];
 if (hourlyTime.length < 7 * 24) {
   throw new Error(`Hourly incompleto: ${hourlyTime.length} ore`);
 }
@@ -129,6 +165,19 @@ if (idxCorrente < 0) idxCorrente = 0;
 const province = {};
 let fallbackIfs = 0;
 ids.forEach((id, p) => {
+  if (!lista[p] || !lista[p].hourly || !lista[p].hourly.time) {
+    const vecchia = precedente && precedente.province && precedente.province[id];
+    if (!vecchia) throw new Error(`Nessun dato ne' snapshot precedente per ${id}`);
+    // Righe vecchie riallineate per timestamp sulle nuove ore
+    // (null dove lo snapshot vecchio non arriva): mai spostare
+    // un valore su un'ora diversa.
+    const perOra = new Map((precedente.hourly_time || [])
+      .map((t, i) => [t, vecchia.hourly[i] || null]));
+    province[id] = { ...vecchia,
+      hourly: hourlyTime.map((t) => perOra.get(t) || null) };
+    provinceNonAggiornate.push(id);
+    return;
+  }
   const hourly = lista[p].hourly;
   const righe = hourlyTime.map((t, i) => {
     const oreDaOra = (new Date(t) - oraCorrente) / 3600000;
@@ -182,9 +231,17 @@ const snapshot = {
   hourly_time: hourlyTime,
   capoluoghi,
   province,
+  ...(provinceNonAggiornate.length
+    ? { province_non_aggiornate: provinceNonAggiornate,
+        snapshot_precedente_at: precedente.generated_at }
+    : {}),
 };
+if (provinceNonAggiornate.length > ids.length / 2) {
+  throw new Error(`Troppo parziale: ${provinceNonAggiornate.length}/${ids.length} ` +
+    'province non aggiornate, tengo snapshot precedente intero');
+}
 await mkdir(dirname(output), { recursive: true });
 await writeFile(output, `${JSON.stringify(snapshot)}\n`);
 console.log(`dati.json consenso: ${ids.length} province, ` +
   `${CAPOLUOGHI.length} capoluoghi, ${hourlyTime.length} ore, ` +
-  `fallback IFS ore=${fallbackIfs} -> ${output}`);
+  `fallback IFS ore=${fallbackIfs}, non aggiornate=${provinceNonAggiornate.length} -> ${output}`);

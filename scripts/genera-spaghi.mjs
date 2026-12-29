@@ -74,17 +74,25 @@ else if (fixtureIdx >= 0) {
 } else {
   // Retry limitato su 429/5xx (IP GitHub condiviso), come dati.
   let risposta;
-  for (let tentativo = 1; tentativo <= 3; tentativo++) {
-    risposta = await fetch(url);
+  for (let tentativo = 1; tentativo <= 4; tentativo++) {
+    try {
+      risposta = await fetch(url, { signal: AbortSignal.timeout(60000) });
+    } catch (e) {
+      // Errori di rete/timeout: prima non ritentati (29/12).
+      console.log(`Tentativo ${tentativo}/4 spaghi: rete ${e.cause?.code || e.name}`);
+      if (tentativo === 4) throw e;
+      await new Promise((r) => setTimeout(r, tentativo * 30000));
+      continue;
+    }
     if (risposta.ok) break;
     const corpo = (await risposta.text()).slice(0, 300);
-    console.log(`Tentativo ${tentativo}/3 spaghi: ` +
+    console.log(`Tentativo ${tentativo}/4 spaghi: ` +
       `HTTP ${risposta.status} ${corpo}`);
     if ((risposta.status !== 429 && risposta.status < 500) ||
-        tentativo === 3) {
+        tentativo === 4) {
       throw new Error(`Ensemble HTTP ${risposta.status}: ${corpo}`);
     }
-    await new Promise((r) => setTimeout(r, tentativo * 70000));
+    await new Promise((r) => setTimeout(r, tentativo * 30000));
   }
   console.log(`Open-Meteo X-RateLimit-Cost: ${risposta.headers.get('x-ratelimit-cost') || 'n.d.'}`);
   json = await risposta.json();
