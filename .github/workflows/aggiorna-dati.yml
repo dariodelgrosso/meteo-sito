@@ -1,22 +1,22 @@
 name: Aggiorna dati meteo
 
-# 8 aggiornamenti/giorno, ogni 3 ore alle :40 UTC, dopo i run
-# principali 00/06/12/18 e intermedi 03/09/15/21 UTC:
-# 23:40/02:40/05:40/08:40/11:40/14:40/17:40/20:40 UTC
-# = 00:40/03:40/06:40/09:40/12:40/15:40/18:40/21:40
-# Europe/Rome in inverno (CET); in estate un'ora avanti.
-# Budget Open-Meteo free (<10.000 chiamate pesate/giorno):
-# consenso 110 localita' x 10 variabili x 8 modelli = 880/giro,
-# in due richieste da 55 province (440 ciascuna);
-# Spaghi 1 localita' x 4 variabili x 307 membri x 15/14 = ~131,6;
-# totale ~1.011,6/giro, ~8.093/giorno (margine ~1.907).
-# Le tre richieste sono distanziate >60s per restare sotto il
-# limite 600 chiamate pesate/minuto. Nessun retry: se un giro
-# fallisce restano online i dati salvati precedenti.
-# workflow_dispatch conta come un giro extra nel budget.
+# Obiettivo: 8 aggiornamenti/giorno (ogni 3 ore alle :40
+# Europe/Rome in inverno), budget Open-Meteo ~8.093/10.000
+# chiamate pesate/giorno, zero chiamate dal telefono.
+#
+# Perche' i tentativi sono ogni 30 minuti: GitHub schedule e'
+# best-effort e in pratica ha consegnato solo ~2-3 run/giorno
+# (19-28/12), saltando/ritardando gli slot; il 28-29/12 i run
+# arrivati sono anche falliti nello step consenso (quota
+# Open-Meteo sull'IP condiviso GitHub). Il guard sotto salta la
+# generazione se i dati salvati hanno meno di 2h30: i tentativi
+# extra non consumano API, recuperano solo slot saltati/falliti
+# entro 30 minuti. Generazione effettiva max ~8/giorno.
+# workflow_dispatch manuale: forza sempre un giro completo
+# (~1.012 chiamate pesate extra nel budget).
 on:
   schedule:
-    - cron: '40 2,5,8,11,14,17,20,23 * * *'
+    - cron: '10,40 * * * *'
   workflow_dispatch:
 
 permissions:
@@ -34,13 +34,43 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Guard freschezza dati salvati
+        id: guard
+        run: |
+          node -e "
+            const fs = require('fs');
+            const eta = (f) => {
+              try {
+                const d = JSON.parse(fs.readFileSync(f, 'utf8'));
+                return (Date.now() - Date.parse(d.generated_at)) / 60000;
+              } catch { return Infinity; }
+            };
+            const manuale = process.env.GITHUB_EVENT_NAME !== 'schedule';
+            const datiMin = eta('dati.json');
+            const spaghiMin = eta('spaghi-benevento.json');
+            const soglia = 150; // 2h30: cadenza effettiva ~3h
+            console.log('eta dati.json minuti:', Math.round(datiMin),
+              'spaghi minuti:', Math.round(spaghiMin),
+              'manuale:', manuale);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT,
+              'dati=' + (manuale || datiMin >= soglia) + '\n' +
+              'spaghi=' + (manuale || spaghiMin >= soglia) + '\n');
+          "
       - name: Genera consenso 110 province (dati.json)
+        id: dati
+        if: steps.guard.outputs.dati == 'true'
+        continue-on-error: true
         run: node scripts/genera-dati.mjs dati.json
       - name: Attesa limite 600 chiamate pesate/minuto
+        if: steps.guard.outputs.dati == 'true' && steps.guard.outputs.spaghi == 'true'
         run: sleep 65
       - name: Genera Spaghi Benevento (spaghi-benevento.json)
+        id: spaghi
+        if: steps.guard.outputs.spaghi == 'true'
+        continue-on-error: true
         run: node scripts/genera-spaghi.mjs spaghi-benevento.json
-      - name: Commit se cambiati
+      - name: Commit se cambiati (anche parziale)
+        if: always()
         run: |
           if git diff --quiet -- dati.json spaghi-benevento.json; then
             echo "dati invariati"
@@ -51,3 +81,8 @@ jobs:
           git add dati.json spaghi-benevento.json
           git commit -m "Aggiorna dati salvati (consenso + spaghi)"
           git push
+      - name: Segnala fallimento generazione
+        if: steps.dati.outcome == 'failure' || steps.spaghi.outcome == 'failure'
+        run: |
+          echo "::error::Generazione fallita (dati: ${{ steps.dati.outcome }}, spaghi: ${{ steps.spaghi.outcome }}); dati salvati precedenti restano online, prossimo tentativo tra 30 minuti."
+          exit 1
