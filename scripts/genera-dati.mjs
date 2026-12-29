@@ -34,12 +34,36 @@ const urlPer = (gruppo) => 'https://api.open-meteo.com/v1/forecast' +
   `&longitude=${gruppo.map((id) => PROVINCE[id].lon).join(',')}` +
   `&hourly=${VARIABILI_ORARIE}&models=${modelli}` +
   '&forecast_days=7&timezone=Europe%2FRome';
-// Due meta' da 55 province: 55 x 10 variabili x 8 modelli / 10 =
-// 440 chiamate pesate ciascuna, sotto il limite 600/minuto (una
-// richiesta unica da 110 peserebbe 880). Pausa 65s tra le meta';
+// Quattro gruppi da ~28 province: 28 x 10 variabili x 8 modelli
+// / 10 = ~224 chiamate pesate ciascuno, ben sotto il limite
+// 600/minuto e con piu' probabilita' di rientrare nella quota
+// residua dell'IP condiviso GitHub (28-29/12: run falliti nello
+// step consenso dopo la pausa, seconda meta' da 440 respinta).
+// Pausa 35s tra i gruppi (max 2 gruppi/minuto = ~448 pesate);
 // il workflow attende altri 65s prima degli Spaghi (~131,6).
-const GRUPPI = [ids.slice(0, 55), ids.slice(55)];
+const GRUPPI = [ids.slice(0, 28), ids.slice(28, 56),
+  ids.slice(56, 83), ids.slice(83)];
 const attesa = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Fetch con retry limitato su 429/5xx: l'IP egress GitHub e'
+// condiviso, la quota Open-Meteo puo' essere momentaneamente
+// esaurita da altri. Backoff 70s/140s, max 3 tentativi; log con
+// status e corpo errore per diagnosi nei run.
+const fetchConRetry = async (url, etichetta) => {
+  let ultimoErrore;
+  for (let tentativo = 1; tentativo <= 3; tentativo++) {
+    const risposta = await fetch(url);
+    if (risposta.ok) return risposta;
+    const corpo = (await risposta.text()).slice(0, 300);
+    ultimoErrore = new Error(
+      `Open-Meteo HTTP ${risposta.status} (${etichetta}): ${corpo}`);
+    console.log(`Tentativo ${tentativo}/3 ${etichetta}: ` +
+      `HTTP ${risposta.status} ${corpo}`);
+    if (risposta.status !== 429 && risposta.status < 500) break;
+    if (tentativo < 3) await attesa(tentativo * 70000);
+  }
+  throw ultimoErrore;
+};
 
 // Fixture sintetica deterministica per test senza bruciare API:
 // stessa forma della risposta multi-localita' x multi-modello.
@@ -76,9 +100,9 @@ if (mock) {
 } else {
   json = [];
   for (let g = 0; g < GRUPPI.length; g++) {
-    if (g > 0) await attesa(65000);
-    const risposta = await fetch(urlPer(GRUPPI[g]));
-    if (!risposta.ok) throw new Error(`Open-Meteo HTTP ${risposta.status}`);
+    if (g > 0) await attesa(35000);
+    const risposta = await fetchConRetry(
+      urlPer(GRUPPI[g]), `gruppo ${g + 1}/${GRUPPI.length}`);
     console.log(`Open-Meteo gruppo ${g + 1}/${GRUPPI.length} ` +
       `X-RateLimit-Cost: ${risposta.headers.get('x-ratelimit-cost') || 'n.d.'}`);
     const parte = await risposta.json();

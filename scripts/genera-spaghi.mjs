@@ -72,8 +72,20 @@ if (mock) json = rispostaMock();
 else if (fixtureIdx >= 0) {
   json = JSON.parse(await readFile(args[fixtureIdx + 1], 'utf8'));
 } else {
-  const risposta = await fetch(url);
-  if (!risposta.ok) throw new Error(`Ensemble HTTP ${risposta.status}`);
+  // Retry limitato su 429/5xx (IP GitHub condiviso), come dati.
+  let risposta;
+  for (let tentativo = 1; tentativo <= 3; tentativo++) {
+    risposta = await fetch(url);
+    if (risposta.ok) break;
+    const corpo = (await risposta.text()).slice(0, 300);
+    console.log(`Tentativo ${tentativo}/3 spaghi: ` +
+      `HTTP ${risposta.status} ${corpo}`);
+    if ((risposta.status !== 429 && risposta.status < 500) ||
+        tentativo === 3) {
+      throw new Error(`Ensemble HTTP ${risposta.status}: ${corpo}`);
+    }
+    await new Promise((r) => setTimeout(r, tentativo * 70000));
+  }
   console.log(`Open-Meteo X-RateLimit-Cost: ${risposta.headers.get('x-ratelimit-cost') || 'n.d.'}`);
   json = await risposta.json();
 }
