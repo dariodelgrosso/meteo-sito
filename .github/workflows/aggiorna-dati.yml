@@ -80,9 +80,23 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add dati.json spaghi-benevento.json
           git commit -m "Aggiorna dati salvati (consenso + spaghi)"
-          git push
-      - name: Segnala fallimento generazione
-        if: steps.dati.outcome == 'failure' || steps.spaghi.outcome == 'failure'
+          # Push con un retry rebase: il 29/12 un giro manuale e'
+          # stato rifiutato (fetch first) per commit concorrente.
+          git push || { git pull --rebase && git push; }
+      # Niente job fallito (e niente email GitHub a Dario) a ogni
+      # tentativo: finche' i dati salvati restano online e' un
+      # warning, si riprova tra 30 minuti. Fallimento vero solo
+      # se ENTRAMBE le generazioni tentate falliscono.
+      - name: Esito generazione
+        if: always()
         run: |
-          echo "::error::Generazione fallita (dati: ${{ steps.dati.outcome }}, spaghi: ${{ steps.spaghi.outcome }}); dati salvati precedenti restano online, prossimo tentativo tra 30 minuti."
-          exit 1
+          dati="${{ steps.dati.outcome }}"
+          spaghi="${{ steps.spaghi.outcome }}"
+          echo "dati=$dati spaghi=$spaghi"
+          if [ "$dati" = "failure" ] && [ "$spaghi" = "failure" ]; then
+            echo "::error::Entrambe le generazioni fallite; dati salvati precedenti restano online."
+            exit 1
+          fi
+          if [ "$dati" = "failure" ] || [ "$spaghi" = "failure" ]; then
+            echo "::warning::Generazione parziale (dati: $dati, spaghi: $spaghi); dati salvati online, prossimo tentativo tra 30 minuti."
+          fi
